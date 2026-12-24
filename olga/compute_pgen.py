@@ -303,6 +303,95 @@ except (ImportError, AttributeError):
 #3) not 'safe mode'. i.e. reading from file, printing to stdout
 
 
+def _precompute_batch_pgens(pgen_model, seqs, seq_types, V_usage_masks,
+                            J_usage_masks, seq_type_out, print_warnings,
+                            n_jobs=None):
+    """Precompute all amino-acid and nucleotide Pgens with the batch engine."""
+    n = len(seqs)
+    aa_vals = [None] * n
+    nt_vals = [None] * n
+    aa_texts = [None] * n
+    q_aa = []
+    q_nt = []
+    q_v = []
+    q_j = []
+    q_vn = []
+    q_jn = []
+    idx_aa = []
+    idx_nt = []
+    for i, seq in enumerate(seqs):
+        st = seq_types[i]
+        if st == 'aaseq':
+            q_aa.append(seq)
+            q_v.append(V_usage_masks[i])
+            q_j.append(J_usage_masks[i])
+            idx_aa.append(i)
+        elif st == 'ntseq' and len(seq) % 3 == 0:
+            if seq_type_out is None or seq_type_out == 'aaseq':
+                aaseq = nt2aa(seq)
+                aa_texts[i] = aaseq
+                q_aa.append(aaseq)
+                q_v.append(V_usage_masks[i])
+                q_j.append(J_usage_masks[i])
+                idx_aa.append(i)
+            if seq_type_out is None or seq_type_out == 'ntseq':
+                q_nt.append(seq)
+                q_vn.append(V_usage_masks[i])
+                q_jn.append(J_usage_masks[i])
+                idx_nt.append(i)
+    if q_aa:
+        vals = pgen_model.compute_aa_CDR3_pgen_batch(
+            q_aa, q_v, q_j, print_warnings=print_warnings, n_jobs=n_jobs)
+        vals = vals.tolist() if hasattr(vals, 'tolist') else list(vals)
+        for k, v in enumerate(vals):
+            aa_vals[idx_aa[k]] = v
+    if q_nt:
+        vals = pgen_model.compute_nt_CDR3_pgen_batch(
+            q_nt, q_vn, q_jn, print_warnings=print_warnings, n_jobs=n_jobs)
+        vals = vals.tolist() if hasattr(vals, 'tolist') else list(vals)
+        for k, v in enumerate(vals):
+            nt_vals[idx_nt[k]] = v
+    return aa_vals, nt_vals, aa_texts
+
+
+def _format_batch_lines(seqs, seq_types, aa_vals, nt_vals, aa_texts,
+                        seq_type_out, delimiter_out):
+    """Pre-format output lines for the fast batch path (no display mode)."""
+    n = len(seqs)
+    d = delimiter_out
+    if seq_types.count('aaseq') == n:
+        return [s + d + str(v) for s, v in zip(seqs, aa_vals)]
+    lines = [None] * n
+    for i in range(n):
+        st = seq_types[i]
+        seq = seqs[i]
+        if st == 'aaseq':
+            lines[i] = seq + d + str(aa_vals[i])
+        elif st == 'ntseq':
+            if len(seq) % 3 == 0:
+                aaseq = aa_texts[i]
+                if seq_type_out is None:
+                    lines[i] = seq + d + str(nt_vals[i]) + d + aaseq + d + str(aa_vals[i])
+                elif seq_type_out == 'ntseq':
+                    lines[i] = seq + d + str(nt_vals[i])
+                elif seq_type_out == 'aaseq':
+                    lines[i] = aaseq + d + str(aa_vals[i])
+                else:
+                    return None
+            else:
+                if seq_type_out is None:
+                    lines[i] = seq + d + '0' + d + 'out_of_frame' + d + '0'
+                elif seq_type_out == 'ntseq':
+                    lines[i] = seq + d + '0'
+                elif seq_type_out == 'aaseq':
+                    lines[i] = 'out_of_frame' + d + '0'
+                else:
+                    return None
+        else:
+            return None
+    return lines
+
+
 def main():
     """Compute Pgens from a file and output to another file."""
 
@@ -349,6 +438,7 @@ def main():
     parser.add_option('--raw_gene_mask_delimiter', type='str', dest='gene_mask_delimiter', help="declare delimiter of gene masks as a raw string.")
     parser.add_option('--comment_delimiter', type='str', dest='comment_delimiter', help="character or string to indicate comment or header lines to skip.")
     parser.add_option('--skip_fast_pgen', action='store_true', dest='skip_fast_pgen', default=False, help='Skip the numba implementation to calculate Pgen, which is much faster.')
+    parser.add_option('--num_threads', type='int', dest='num_threads', default=None, help='number of worker threads for the batch Pgen implementation (default: all available threads).')
 
     (options, args) = parser.parse_args()
 
@@ -510,6 +600,7 @@ def main():
     V_mask_index = options.V_mask_index #Default is not conditioning on V identity
     J_mask_index = options.J_mask_index #Default is not conditioning on J identity
     skip_empty = options.skip_empty
+    num_threads = options.num_threads
 
     seq_type_out = options.seq_type_out #type of pgens to be computed. Can be ntseq, aaseq, or both
     if seq_type_out is not None:
@@ -591,6 +682,11 @@ def main():
         J_usage_masks = []
 
         infile = open(infile_name, 'r')
+        nt_char_set = set('ACGTacgt')
+        aa_char_set = set(aa_alphabet)
+        regex_char_set = set(aa_alphabet + '[]{}0123456789,')
+        v_mask_cache = {}
+        j_mask_cache = {}
 
         for i, line in enumerate(infile):
             if comment_delimiter is not None: #Default case -- no comments/header delimiter
@@ -615,7 +711,15 @@ def main():
                         seq_types.append('aaseq')
                 else:
                     seqs.append(seq)
-                    seq_types.append(determine_seq_type(seq, aa_alphabet))
+                    seq_chars = set(seq)
+                    if seq_chars <= nt_char_set:
+                        seq_types.append('ntseq')
+                    elif seq_chars <= aa_char_set:
+                        seq_types.append('aaseq')
+                    elif seq_chars <= regex_char_set:
+                        seq_types.append('regex')
+                    else:
+                        seq_types.append(None)
             except IndexError: #no index match for seq
                 if skip_empty and len(line.strip()) == 0:
                     continue
@@ -629,16 +733,20 @@ def main():
                 V_usage_masks.append(None) #default mask
             else:
                 try:
-                    V_usage_mask = split_line[V_mask_index].strip().split(gene_mask_delimiter)
-                    #check that all V gene/allele names are recognized
-                    if all([gene_to_num_str(v, 'V') in pgen_model.V_mask_mapping for v in V_usage_mask]):
-                        V_usage_masks.append(V_usage_mask)
-                    else:
-                        print(str(V_usage_mask) + " is not a usable V_usage_mask composed exclusively of recognized V gene/allele names")
-                        print('Unrecognized V gene/allele names: ' + ', '.join([v for v in V_usage_mask if gene_to_num_str(v, 'V') not in pgen_model.V_mask_mapping.keys()]))
-                        print('Exiting...')
-                        infile.close()
-                        return -1
+                    V_mask_raw = split_line[V_mask_index].strip()
+                    V_usage_mask = v_mask_cache.get(V_mask_raw)
+                    if V_usage_mask is None:
+                        V_usage_mask = V_mask_raw.split(gene_mask_delimiter)
+                        #check that all V gene/allele names are recognized
+                        if all([gene_to_num_str(v, 'V') in pgen_model.V_mask_mapping for v in V_usage_mask]):
+                            v_mask_cache[V_mask_raw] = V_usage_mask
+                        else:
+                            print(str(V_usage_mask) + " is not a usable V_usage_mask composed exclusively of recognized V gene/allele names")
+                            print('Unrecognized V gene/allele names: ' + ', '.join([v for v in V_usage_mask if gene_to_num_str(v, 'V') not in pgen_model.V_mask_mapping.keys()]))
+                            print('Exiting...')
+                            infile.close()
+                            return -1
+                    V_usage_masks.append(V_usage_mask)
                 except IndexError: #no index match for V_mask_index
                     print('V_mask_index is out of range')
                     print('Exiting...')
@@ -650,16 +758,20 @@ def main():
                 J_usage_masks.append(None) #default mask
             else:
                 try:
-                    J_usage_mask = split_line[J_mask_index].strip().split(gene_mask_delimiter)
-                    #check that all V gene/allele names are recognized
-                    if all([gene_to_num_str(j, 'J') in pgen_model.J_mask_mapping for j in J_usage_mask]):
-                        J_usage_masks.append(J_usage_mask)
-                    else:
-                        print(str(J_usage_mask) + " is not a usable J_usage_mask composed exclusively of recognized J gene/allele names")
-                        print('Unrecognized J gene/allele names: ' + ', '.join([j for j in J_usage_mask if gene_to_num_str(j, 'J') not in pgen_model.J_mask_mapping.keys()]))
-                        print('Exiting...')
-                        infile.close()
-                        return -1
+                    J_mask_raw = split_line[J_mask_index].strip()
+                    J_usage_mask = j_mask_cache.get(J_mask_raw)
+                    if J_usage_mask is None:
+                        J_usage_mask = J_mask_raw.split(gene_mask_delimiter)
+                        #check that all J gene/allele names are recognized
+                        if all([gene_to_num_str(j, 'J') in pgen_model.J_mask_mapping for j in J_usage_mask]):
+                            j_mask_cache[J_mask_raw] = J_usage_mask
+                        else:
+                            print(str(J_usage_mask) + " is not a usable J_usage_mask composed exclusively of recognized J gene/allele names")
+                            print('Unrecognized J gene/allele names: ' + ', '.join([j for j in J_usage_mask if gene_to_num_str(j, 'J') not in pgen_model.J_mask_mapping.keys()]))
+                            print('Exiting...')
+                            infile.close()
+                            return -1
+                    J_usage_masks.append(J_usage_mask)
                 except IndexError: #no index match for J_mask_index
                     print('J_mask_index is out of range')
                     print('Exiting...')
@@ -716,76 +828,105 @@ def main():
 
             outfile = open(outfile_name, 'w')
             start_time = time.time()
-            for i, seq in enumerate(seqs):
-                if seq_types[i] == 'aaseq':
-                    #Compute Pgen and print out
-                    c_pgen_line = seq + delimiter_out + str(pgen_model.compute_aa_CDR3_pgen(seq, V_usage_masks[i], J_usage_masks[i], print_warnings))
-                if seq_types[i] == 'regex':
-                    #Compute Pgen and print out
-                    c_pgen_line = seq + delimiter_out + str(pgen_model.compute_regex_CDR3_template_pgen(seq, V_usage_masks[i], J_usage_masks[i], print_warnings))
-                elif seq_types[i] == 'ntseq':
-                    ntseq = seq
-                    if len(ntseq) % 3 == 0: #inframe sequence
-                        aaseq = nt2aa(ntseq)
-                        #Compute Pgen and print out based on recomb_type and seq_type_out
-                        if seq_type_out is None:
-                            c_pgen_line = ntseq + delimiter_out + str(pgen_model.compute_nt_CDR3_pgen(ntseq, V_usage_masks[i], J_usage_masks[i], print_warnings)) + delimiter_out + aaseq + delimiter_out +  str(pgen_model.compute_aa_CDR3_pgen(aaseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
-                        elif seq_type_out == 'ntseq':
-                            c_pgen_line = ntseq + delimiter_out + str(pgen_model.compute_nt_CDR3_pgen(ntseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
-                        elif seq_type_out == 'aaseq':
-                            c_pgen_line = aaseq + delimiter_out + str(pgen_model.compute_aa_CDR3_pgen(aaseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
-                    else: #out of frame sequence -- Pgens are 0 and use 'out_of_frame' for aaseq
-                        if seq_type_out is None:
-                            c_pgen_line = ntseq + delimiter_out + '0' + delimiter_out + 'out_of_frame' + delimiter_out + '0'
-                        elif seq_type_out == 'ntseq':
-                            c_pgen_line = ntseq + delimiter_out + '0'
-                        elif seq_type_out == 'aaseq':
-                            c_pgen_line = 'out_of_frame' + delimiter_out + '0'
-
-                outfile.write(c_pgen_line + '\n')
-
-                #Print time update
-                if display_seqs:
-                    cc_time = time.time()
-                    c_time = cc_time - start_time
-                    times_for_speed_calc = [cc_time] + times_for_speed_calc[:num_lines_for_display]
-                    c_avg_speed = (len(times_for_speed_calc)-1)/(times_for_speed_calc[0] - times_for_speed_calc[-1])
-
-                    #eta = ((len(seqs) - (i+1))/float(i+1))*c_time
-
-                    eta = (len(seqs) - (i+1))/c_avg_speed
-
-                    lines_for_display = [c_pgen_line] + lines_for_display[:num_lines_for_display]
-
-
-                    c_time_str = '%s hours, %s minutes, and %s seconds.'%(repr(int(c_time)//3600).rjust(3), repr((int(c_time)//60)%60).rjust(2), repr(int(c_time)%60).rjust(2))
-                    eta_str = '%s hours, %s minutes, and %s seconds.'%(repr(int(eta)//3600).rjust(3), repr((int(eta)//60)%60).rjust(2), repr(int(eta)%60).rjust(2))
-                    time_str = 'Time to compute Pgen on %s seqs: %s \nEst. time for remaining %s seqs: %s'%(repr(i+1).rjust(9), c_time_str, repr(len(seqs) - (i + 1)).rjust(9), eta_str)
-                    speed_str = 'Current Pgen computation speed: %s seqs/min'%(repr(round((len(times_for_speed_calc)-1)*60/(times_for_speed_calc[0] - times_for_speed_calc[-1]), 2)).rjust(8))
-                    display_str = '\n'.join(lines_for_display[::-1]) + '\n' + '-'*80 + '\n' + time_str + '\n' + speed_str + '\n' + '-'*80
-                    print('\033[2J' + display_str)
-                elif (i+1)%seqs_per_time_update == 0 and time_updates:
-                    c_time = time.time() - start_time
-                    eta = ((len(seqs) - (i+1))/(i+1))*c_time
-                    if c_time > 86400: #more than a day
-                        c_time_str = '%d days, %d hours, %d minutes, and %.2f seconds.'%(int(c_time)//86400, (int(c_time)//3600)%24, (int(c_time)//60)%60, c_time%60)
-                    elif c_time > 3600: #more than an hr
-                        c_time_str = '%d hours, %d minutes, and %.2f seconds.'%((int(c_time)//3600)%24, (int(c_time)//60)%60, c_time%60)
-                    elif c_time > 60: #more than a min
-                        c_time_str = '%d minutes and %.2f seconds.'%((int(c_time)//60)%60, c_time%60)
+            use_batch = hasattr(pgen_model, 'compute_aa_CDR3_pgen_batch')
+            if use_batch:
+                aa_vals, nt_vals, aa_texts = _precompute_batch_pgens(
+                    pgen_model, seqs, seq_types, V_usage_masks, J_usage_masks,
+                    seq_type_out, print_warnings, n_jobs=num_threads)
+            prebuilt_lines = None
+            if use_batch and not display_seqs:
+                prebuilt_lines = _format_batch_lines(
+                    seqs, seq_types, aa_vals, nt_vals, aa_texts,
+                    seq_type_out, delimiter_out)
+            if prebuilt_lines is not None and not time_updates:
+                if prebuilt_lines:
+                    outfile.write('\n'.join(prebuilt_lines))
+                    outfile.write('\n')
+            else:
+                for i, seq in enumerate(seqs):
+                    if prebuilt_lines is not None:
+                        c_pgen_line = prebuilt_lines[i]
                     else:
-                        c_time_str = '%.2f seconds.'%(c_time)
+                        if seq_types[i] == 'aaseq':
+                            if use_batch:
+                                c_pgen_line = seq + delimiter_out + str(aa_vals[i])
+                            else:
+                                c_pgen_line = seq + delimiter_out + str(pgen_model.compute_aa_CDR3_pgen(seq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                        if seq_types[i] == 'regex':
+                            #Compute Pgen and print out
+                            c_pgen_line = seq + delimiter_out + str(pgen_model.compute_regex_CDR3_template_pgen(seq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                        elif seq_types[i] == 'ntseq':
+                            ntseq = seq
+                            if len(ntseq) % 3 == 0: #inframe sequence
+                                aaseq = aa_texts[i] if use_batch else nt2aa(ntseq)
+                                #Compute Pgen and print out based on recomb_type and seq_type_out
+                                if seq_type_out is None:
+                                    if use_batch:
+                                        c_pgen_line = ntseq + delimiter_out + str(nt_vals[i]) + delimiter_out + aaseq + delimiter_out + str(aa_vals[i])
+                                    else:
+                                        c_pgen_line = ntseq + delimiter_out + str(pgen_model.compute_nt_CDR3_pgen(ntseq, V_usage_masks[i], J_usage_masks[i], print_warnings)) + delimiter_out + aaseq + delimiter_out +  str(pgen_model.compute_aa_CDR3_pgen(aaseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                                elif seq_type_out == 'ntseq':
+                                    if use_batch:
+                                        c_pgen_line = ntseq + delimiter_out + str(nt_vals[i])
+                                    else:
+                                        c_pgen_line = ntseq + delimiter_out + str(pgen_model.compute_nt_CDR3_pgen(ntseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                                elif seq_type_out == 'aaseq':
+                                    if use_batch:
+                                        c_pgen_line = aaseq + delimiter_out + str(aa_vals[i])
+                                    else:
+                                        c_pgen_line = aaseq + delimiter_out + str(pgen_model.compute_aa_CDR3_pgen(aaseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                            else: #out of frame sequence -- Pgens are 0 and use 'out_of_frame' for aaseq
+                                if seq_type_out is None:
+                                    c_pgen_line = ntseq + delimiter_out + '0' + delimiter_out + 'out_of_frame' + delimiter_out + '0'
+                                elif seq_type_out == 'ntseq':
+                                    c_pgen_line = ntseq + delimiter_out + '0'
+                                elif seq_type_out == 'aaseq':
+                                    c_pgen_line = 'out_of_frame' + delimiter_out + '0'
 
-                    if eta > 86400: #more than a day
-                        eta_str = '%d days, %d hours, %d minutes, and %.2f seconds.'%(int(eta)//86400, (int(eta)//3600)%24, (int(eta)//60)%60, eta%60)
-                    elif eta > 3600: #more than an hr
-                        eta_str = '%d hours, %d minutes, and %.2f seconds.'%((int(eta)//3600)%24, (int(eta)//60)%60, eta%60)
-                    elif eta > 60: #more than a min
-                        eta_str = '%d minutes and %.2f seconds.'%((int(eta)//60)%60, eta%60)
-                    else:
-                        eta_str = '%.2f seconds.'%(eta)
+                    outfile.write(c_pgen_line + '\n')
 
-                    print('Pgen computed for %d sequences in: %s Estimated time remaining: %s'%(i+1, c_time_str, eta_str))
+                    #Print time update
+                    if display_seqs:
+                        cc_time = time.time()
+                        c_time = cc_time - start_time
+                        times_for_speed_calc = [cc_time] + times_for_speed_calc[:num_lines_for_display]
+                        c_avg_speed = (len(times_for_speed_calc)-1)/(times_for_speed_calc[0] - times_for_speed_calc[-1])
+
+                        #eta = ((len(seqs) - (i+1))/float(i+1))*c_time
+
+                        eta = (len(seqs) - (i+1))/c_avg_speed
+
+                        lines_for_display = [c_pgen_line] + lines_for_display[:num_lines_for_display]
+
+
+                        c_time_str = '%s hours, %s minutes, and %s seconds.'%(repr(int(c_time)//3600).rjust(3), repr((int(c_time)//60)%60).rjust(2), repr(int(c_time)%60).rjust(2))
+                        eta_str = '%s hours, %s minutes, and %s seconds.'%(repr(int(eta)//3600).rjust(3), repr((int(eta)//60)%60).rjust(2), repr(int(eta)%60).rjust(2))
+                        time_str = 'Time to compute Pgen on %s seqs: %s \nEst. time for remaining %s seqs: %s'%(repr(i+1).rjust(9), c_time_str, repr(len(seqs) - (i + 1)).rjust(9), eta_str)
+                        speed_str = 'Current Pgen computation speed: %s seqs/min'%(repr(round((len(times_for_speed_calc)-1)*60/(times_for_speed_calc[0] - times_for_speed_calc[-1]), 2)).rjust(8))
+                        display_str = '\n'.join(lines_for_display[::-1]) + '\n' + '-'*80 + '\n' + time_str + '\n' + speed_str + '\n' + '-'*80
+                        print('\033[2J' + display_str)
+                    elif (i+1)%seqs_per_time_update == 0 and time_updates:
+                        c_time = time.time() - start_time
+                        eta = ((len(seqs) - (i+1))/(i+1))*c_time
+                        if c_time > 86400: #more than a day
+                            c_time_str = '%d days, %d hours, %d minutes, and %.2f seconds.'%(int(c_time)//86400, (int(c_time)//3600)%24, (int(c_time)//60)%60, c_time%60)
+                        elif c_time > 3600: #more than an hr
+                            c_time_str = '%d hours, %d minutes, and %.2f seconds.'%((int(c_time)//3600)%24, (int(c_time)//60)%60, c_time%60)
+                        elif c_time > 60: #more than a min
+                            c_time_str = '%d minutes and %.2f seconds.'%((int(c_time)//60)%60, c_time%60)
+                        else:
+                            c_time_str = '%.2f seconds.'%(c_time)
+
+                        if eta > 86400: #more than a day
+                            eta_str = '%d days, %d hours, %d minutes, and %.2f seconds.'%(int(eta)//86400, (int(eta)//3600)%24, (int(eta)//60)%60, eta%60)
+                        elif eta > 3600: #more than an hr
+                            eta_str = '%d hours, %d minutes, and %.2f seconds.'%((int(eta)//3600)%24, (int(eta)//60)%60, eta%60)
+                        elif eta > 60: #more than a min
+                            eta_str = '%d minutes and %.2f seconds.'%((int(eta)//60)%60, eta%60)
+                        else:
+                            eta_str = '%.2f seconds.'%(eta)
+
+                        print('Pgen computed for %d sequences in: %s Estimated time remaining: %s'%(i+1, c_time_str, eta_str))
 
             c_time = time.time() - start_time
             if c_time > 86400: #more than a day
@@ -802,24 +943,40 @@ def main():
 
         else: #NO OUTFILE -- print directly to stdout
             start_time = time.time()
+            use_batch = hasattr(pgen_model, 'compute_aa_CDR3_pgen_batch')
+            if use_batch:
+                aa_vals, nt_vals, aa_texts = _precompute_batch_pgens(
+                    pgen_model, seqs, seq_types, V_usage_masks, J_usage_masks,
+                    seq_type_out, print_warnings, n_jobs=num_threads)
             for i, seq in enumerate(seqs):
                 if seq_types[i] == 'aaseq':
-                    #Compute Pgen and print out
-                    c_pgen_line = seq + delimiter_out + str(pgen_model.compute_aa_CDR3_pgen(seq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                    if use_batch:
+                        c_pgen_line = seq + delimiter_out + str(aa_vals[i])
+                    else:
+                        c_pgen_line = seq + delimiter_out + str(pgen_model.compute_aa_CDR3_pgen(seq, V_usage_masks[i], J_usage_masks[i], print_warnings))
                 if seq_types[i] == 'regex':
                     #Compute Pgen and print out
                     c_pgen_line = seq + delimiter_out + str(pgen_model.compute_regex_CDR3_template_pgen(seq, V_usage_masks[i], J_usage_masks[i], print_warnings))
                 elif seq_types[i] == 'ntseq':
                     ntseq = seq
                     if len(ntseq) % 3 == 0: #inframe sequence
-                        aaseq = nt2aa(ntseq)
+                        aaseq = aa_texts[i] if use_batch else nt2aa(ntseq)
                         #Compute Pgen and print out based on recomb_type and seq_type_out
                         if seq_type_out is None:
-                            c_pgen_line = ntseq + delimiter_out + str(pgen_model.compute_nt_CDR3_pgen(ntseq, V_usage_masks[i], J_usage_masks[i], print_warnings)) + delimiter_out + aaseq + delimiter_out +  str(pgen_model.compute_aa_CDR3_pgen(aaseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                            if use_batch:
+                                c_pgen_line = ntseq + delimiter_out + str(nt_vals[i]) + delimiter_out + aaseq + delimiter_out + str(aa_vals[i])
+                            else:
+                                c_pgen_line = ntseq + delimiter_out + str(pgen_model.compute_nt_CDR3_pgen(ntseq, V_usage_masks[i], J_usage_masks[i], print_warnings)) + delimiter_out + aaseq + delimiter_out +  str(pgen_model.compute_aa_CDR3_pgen(aaseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
                         elif seq_type_out == 'ntseq':
-                            c_pgen_line = ntseq + delimiter_out + str(pgen_model.compute_nt_CDR3_pgen(ntseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                            if use_batch:
+                                c_pgen_line = ntseq + delimiter_out + str(nt_vals[i])
+                            else:
+                                c_pgen_line = ntseq + delimiter_out + str(pgen_model.compute_nt_CDR3_pgen(ntseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
                         elif seq_type_out == 'aaseq':
-                            c_pgen_line = aaseq + delimiter_out + str(pgen_model.compute_aa_CDR3_pgen(aaseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
+                            if use_batch:
+                                c_pgen_line = aaseq + delimiter_out + str(aa_vals[i])
+                            else:
+                                c_pgen_line = aaseq + delimiter_out + str(pgen_model.compute_aa_CDR3_pgen(aaseq, V_usage_masks[i], J_usage_masks[i], print_warnings))
                     else: #out of frame sequence -- Pgens are 0 and use 'out_of_frame' for aaseq
                         if seq_type_out is None:
                             c_pgen_line = ntseq + delimiter_out + '0' + delimiter_out + 'out_of_frame' + delimiter_out + '0'
