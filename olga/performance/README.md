@@ -122,6 +122,39 @@ p = fast_model.compute_nt_CDR3_pgen('TGTGCCAGTAGTATAACAACCCAGGGCTTGTACGAGCAGTACT
 > The first invocation will have a bit of a delay since numba needs to compile (~ 45s), but
 that only happens once.
 
+## Batch API and multithreading
+
+For large inputs, `FastPgen` also exposes vectorised batch methods that compute
+many sequences in one call and run on multiple threads (via `numba`):
+
+```python
+import numpy as np
+fast_model = FastPgen(base_model)
+
+# Amino acid CDR3s. Masks may be None, a single gene (or list of genes)
+# applied to every sequence, or a per-sequence list.
+pgens = fast_model.compute_aa_CDR3_pgen_batch(
+    ['CAWSVAPDRGGYTF', 'CASSLGQAYEQYF'],
+    V_usage_masks=['TRBV30', None],
+    J_usage_masks='TRBJ1-2',
+    n_jobs=8,            # default: all numba threads
+)
+
+# In-frame nucleotide CDR3s
+pgens_nt = fast_model.compute_nt_CDR3_pgen_batch(nt_seqs, n_jobs=8)
+```
+
+Both return a `numpy.ndarray` of `float64`. Invalid sequences get a Pgen of `0`
+(a message is printed if `print_warnings=True`). Results do not depend on `n_jobs`.
+
+On the command line, `olga-compute_pgen` uses the batch path automatically when the
+fast implementation is active, and the number of worker threads can be set with the new
+`--num_threads` option (default: all available threads). Output format is unchanged.
+
+```bash
+olga-compute_pgen --humanTRB -i seqs.txt -o pgens.txt --num_threads 8
+```
+
 ## Limitations
 
 This submodule is only for computing Pgen, not generating sequences. It seems
