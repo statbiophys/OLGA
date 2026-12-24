@@ -351,6 +351,13 @@ class PreprocessedParametersVDJ(PreprocessedParameters):
         
         self.cutD_genomic_CDR3_segs = genomic_data.cutD_genomic_CDR3_segs
         self.D_allele_names = [D[0] for D in genomic_data.genD]
+
+        # Keep copies of the marginals used to build the preprocessed vectors
+        # (SequenceGeneration mutates the generative_model arrays in place).
+        self.PV = np.array(generative_model.PV, copy=True)
+        self.PdelV_given_V = np.array(generative_model.PdelV_given_V, copy=True)
+        self.PdelJ_given_J = np.array(generative_model.PdelJ_given_J, copy=True)
+        self.PJ = np.array(np.sum(generative_model.PDJ, axis=0), copy=True)
         
         #Set the V genomic Pi arrays
         self.PVdelV_nt_pos_vec = None
@@ -830,6 +837,10 @@ class PreprocessedParametersVJ(PreprocessedParameters):
             
 
         self.PVJ = generative_model.PVJ
+        # Keep copies of the marginals used to build the preprocessed vectors
+        # (SequenceGeneration mutates the generative_model arrays in place).
+        self.PdelV_given_V = np.array(generative_model.PdelV_given_V, copy=True)
+        self.PdelJ_given_J = np.array(generative_model.PdelJ_given_J, copy=True)
         
         #Set the V genomic Pi arrays
         self.PVdelV_nt_pos_vec = None
